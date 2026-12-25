@@ -27,8 +27,12 @@ type Config struct {
 
 // Load reads configuration from environment variables with safe local defaults.
 func Load() Config {
+	port := getEnv("GATEWAY_PORT", "")
+	if port == "" {
+		port = getEnv("PORT", "8088")
+	}
 	return Config{
-		Port:                 getEnv("GATEWAY_PORT", "8088"),
+		Port:                 port,
 		DataDir:              getEnv("GATEWAY_DATA_DIR", "./data"),
 		OpenAIAPIKey:         strings.TrimSpace(os.Getenv("OPENAI_API_KEY")),
 		OpenAIBaseURL:        strings.TrimRight(getEnv("OPENAI_BASE_URL", "https://api.openai.com/v1"), "/"),

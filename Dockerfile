@@ -19,6 +19,5 @@ COPY --from=go-builder /out/gateway /app/gateway
 COPY --from=web-builder /src/web/dist /app/web/dist
 RUN mkdir -p /app/data
 EXPOSE 8088
-ENV GATEWAY_PORT=8088
 ENV GATEWAY_DATA_DIR=/app/data
 CMD ["/app/gateway"]
