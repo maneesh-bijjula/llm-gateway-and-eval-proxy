@@ -1,50 +1,51 @@
 # LLM Gateway & Eval Proxy
 
+[![Live Demo](https://img.shields.io/badge/Live%20Demo-Render-10b981?logo=render&logoColor=white)](https://llm-gateway-and-eval-proxy.onrender.com)
 [![CI](https://github.com/maneesh-bijjula/llm-gateway-and-eval-proxy/actions/workflows/ci.yml/badge.svg)](https://github.com/maneesh-bijjula/llm-gateway-and-eval-proxy/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-emerald.svg)](LICENSE)
 ![Go](https://img.shields.io/badge/Go-1.24%20(stdlib)-00ADD8?logo=go&logoColor=white)
 ![React](https://img.shields.io/badge/React-19-61DAFB?logo=react&logoColor=black)
 
-A zero-dependency **Go** OpenAI-compatible reverse proxy and **React/TypeScript** observability console built for reliable LLM & agent deployments. It adds exact + semantic caching, automatic multi-provider failover, per-tenant RPM/USD budget guardrails, SSE token streaming, Prometheus metrics, and one-click trace-to-eval regression replay.
+A zero-dependency **Go** OpenAI-compatible reverse proxy and **React/TypeScript** observability console built for reliable LLM and agent systems. It provides tenant-isolated semantic caching, automatic multi-provider failover, atomic per-tenant RPM and USD budget guardrails, SSE token streaming, Prometheus metrics, and trace-to-eval regression replay.
 
-Works out of the box in deterministic demo mode (no API keys required), or proxies real OpenAI-compatible endpoints via environment variables.
+**[Open Live Demo →](https://llm-gateway-and-eval-proxy.onrender.com)** *(hosted on Render free tier — first request after idle takes ~15–30s to wake).*
 
 ## Architecture
 
 ```mermaid
 flowchart LR
     Client["App / OpenAI SDK"] --> Proxy["Go Gateway (:8088)\n/v1/chat/completions"]
-    Proxy --> Guard["Budget Guard\nRPM + Daily USD"]
-    Guard --> Cache["Semantic Cache\nSHA-256 + Cosine Similarity"]
+    Proxy --> Guard["Budget Guard\nRPM + Atomic USD Reservation"]
+    Guard --> Cache["Semantic Cache\nTenant-Scoped · Cosine Similarity"]
     Cache -- "Hit" --> Client
     Cache -- "Miss" --> Router["Failover Router\nPrimary → Fallback"]
-    Router --> Upstreams["OpenAI-Compatible\nUpstreams / Mock"]
-    Proxy --> Store["Traces & Golden Evals\n(data/evals.json)"]
+    Router --> Upstreams["OpenAI-Compatible\nUpstreams / Demo Mock"]
+    Proxy --> Store["Traces & Golden Evals"]
     Proxy --> Metrics["Prometheus\n/metrics"]
     Store --> UI["React Dashboard\nWaterfall · Replay · Budgets"]
 ```
 
-## Features
+## Key Engineering Highlights
 
-- **Drop-in OpenAI-compatible proxy** (`POST /v1/chat/completions`, `GET /v1/models`) supporting both JSON and **Server-Sent Events (SSE)** token streaming.
-- **Hybrid semantic cache** combining SHA-256 exact match with L2-normalized hybrid token/trigram cosine similarity, TTL expiry, and LRU eviction.
-- **Automatic multi-provider failover** with fault injection (`x_simulate_fault`: `primary_500` or `primary_429`) to test resilience and inspect error/fallback spans in the trace waterfall.
-- **Per-tenant rate limits & spend guardrails** keyed by `X-Tenant-Key` or hashed `Authorization: Bearer` token, returning `429` with `Retry-After` when limits are exceeded.
-- **Trace-to-eval replay loop:** inspect request span waterfalls (`budget_guard` → `semantic_cache` → `upstream_*`), promote any trace into a golden eval case, and replay your suite against candidate models with substring, JSON validity, latency, and cost-delta checks.
-- **Prometheus exporter** at `GET /metrics` (`gateway_requests_total`, `gateway_cache_hits_total`, `gateway_failovers_total`, `gateway_rate_limited_total`, `gateway_cost_usd_total`, `gateway_saved_usd_total`, `gateway_avg_ttft_ms`).
-- **Zero external Go dependencies** (standard library only), multi-stage Alpine Docker image, Compose setup, and race-tested CI pipeline.
+- **Drop-in OpenAI-compatible proxy** (`POST /v1/chat/completions`, `GET /v1/models`) supporting both JSON and **Server-Sent Events (SSE)** streaming. SSE `200` headers are deferred until the first emitted token so pre-token upstream failures return proper HTTP `502` errors instead of empty completions.
+- **Tenant-isolated hybrid semantic cache:** combines SHA-256 exact match with L2-normalized token, stem-prefix, and character-trigram cosine similarity, TTL expiry, and LRU eviction. Entries are partitioned by tenant, model, `temperature`, and `max_tokens` to prevent cross-tenant data leaks and option mismatches.
+- **Automatic multi-provider failover:** routes across an ordered upstream chain and strips gateway-only control fields (`x_cache_bypass`, `x_simulate_fault`) before forwarding to external OpenAI-compatible providers. Fault-injected requests always bypass cache lookup and storage.
+- **Atomic rate limits & daily USD budgets:** reserves estimated cost pre-flight and reconciles actual spend on completion, cache hit, or failure — preventing concurrent bursts from exceeding daily caps. Derives tenant identity from `Authorization: Bearer` first so callers cannot spoof `X-Tenant-Key`.
+- **Trace-to-eval replay loop:** inspects per-request span waterfalls (`budget_guard` → `semantic_cache` → `upstream_*`), promotes any production trace into a golden eval case, and replays the suite against candidate models with substring, JSON validity, latency, and cost-delta checks.
+- **Security & observability:** optional constant-time `GATEWAY_ADMIN_KEY` guard for `/api/*` and `/metrics`, strict CORS origin allowlisting (`GATEWAY_ALLOWED_ORIGINS`), localhost-bound Docker Compose defaults, and Prometheus metrics (`gateway_requests_total`, `gateway_cache_hits_total`, `gateway_failovers_total`, `gateway_rate_limited_total`, `gateway_cost_usd_total`, `gateway_saved_usd_total`, `gateway_avg_ttft_ms`).
+- **Zero external Go dependencies** (standard library only), multi-stage Alpine Docker build, and race-tested CI pipeline.
 
 ## Quick Start
 
-### Docker Compose (Recommended)
-
 ```bash
+git clone https://github.com/maneesh-bijjula/llm-gateway-and-eval-proxy.git
+cd llm-gateway-and-eval-proxy
 docker compose up --build
 ```
 
-Open [http://localhost:8088](http://localhost:8088) for the observability dashboard, or point any OpenAI SDK at `http://localhost:8088/v1`.
+Open [http://localhost:8088](http://localhost:8088) for the observability dashboard. Runs immediately in deterministic demo mode with no API keys required.
 
-### Drop-in Python OpenAI SDK Example
+### Drop-in OpenAI SDK Example
 
 ```python
 from openai import OpenAI
@@ -64,49 +65,26 @@ print(resp.choices[0].message.content)
 ### curl Smoke Test
 
 ```bash
-# 1. Seed cache
-curl -s http://localhost:8088/v1/chat/completions \
-  -H "Content-Type: application/json" \
-  -H "X-Tenant-Key: demo-default" \
-  -d '{"model":"gpt-4o-mini","messages":[{"role":"user","content":"Explain Raft consensus algorithm"}]}' | jq .
-
-# 2. Trigger a semantic cache hit
+# 1. Seed cache (X-Gateway-Cache: MISS)
 curl -si http://localhost:8088/v1/chat/completions \
   -H "Content-Type: application/json" \
   -H "X-Tenant-Key: demo-default" \
-  -d '{"model":"gpt-4o-mini","messages":[{"role":"user","content":"Please explain the Raft consensus algorithm?"}]}' | grep -i x-gateway-cache
+  -d '{"model":"gpt-4o-mini","messages":[{"role":"user","content":"Explain Raft consensus algorithm"}]}' | grep -i x-gateway-
 
-# 3. Inspect Prometheus metrics
-curl -s http://localhost:8088/metrics
-```
+# 2. Paraphrased query hits semantic cache (X-Gateway-Cache: HIT_SEMANTIC)
+curl -si http://localhost:8088/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -H "X-Tenant-Key: demo-default" \
+  -d '{"model":"gpt-4o-mini","messages":[{"role":"user","content":"Please explain the Raft consensus algorithm?"}]}' | grep -i x-gateway-
 
-## Deploy
-
-Because the gateway includes a live **Go HTTP/SSE backend** (not a static site), deploy it as a container rather than GitHub Pages:
-
-### Option 1: One-Click Render (Free HTTPS URL)
-
-[![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy?repo=https://github.com/maneesh-bijjula/llm-gateway-and-eval-proxy)
-
-Uses [`render.yaml`](render.yaml) to run the multi-stage Docker image with health checks on `/healthz`. Works immediately in deterministic demo mode without API keys, or configure `OPENAI_API_KEY` in the Render dashboard. Note: Render's free tier sleeps after inactivity and uses ephemeral local disk, so `data/evals.json` resets on cold restarts unless a persistent disk is attached.
-
-### Option 2: Prebuilt GHCR Container Image
-
-Every push to `main` publishes a container image to GitHub Container Registry via [`.github/workflows/deploy.yml`](.github/workflows/deploy.yml) (`latest` is only updated from `refs/heads/main`).
-
-New user-scoped GHCR packages default to **private** — either switch the package visibility to **Public** in GitHub → Packages settings, or authenticate first with a token holding `read:packages`:
-
-```bash
-# If the package is still private:
-echo "$GH_TOKEN" | docker login ghcr.io -u maneesh-bijjula --password-stdin
-
-# Pull and run (bind to localhost by default):
-docker run --rm -p 127.0.0.1:8088:8088 ghcr.io/maneesh-bijjula/llm-gateway-and-eval-proxy:latest
+# 3. Simulated primary failure fails over cleanly (X-Gateway-Provider: mock-fallback)
+curl -si http://localhost:8088/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -H "X-Tenant-Key: demo-default" \
+  -d '{"model":"gpt-4o-mini","x_simulate_fault":"primary_500","messages":[{"role":"user","content":"Explain Raft consensus algorithm"}]}' | grep -i x-gateway-
 ```
 
 ## Configuration
-
-Copy `.env.example` to `.env` to proxy real upstream providers:
 
 | Variable | Default | Description |
 | --- | --- | --- |
@@ -119,22 +97,15 @@ Copy `.env.example` to `.env` to proxy real upstream providers:
 | `CACHE_SIMILARITY_THRESHOLD` | `0.72` | Cosine similarity threshold for semantic hits |
 | `DEFAULT_RPM_LIMIT` | `60` | Default per-tenant requests per minute |
 | `DEFAULT_DAILY_USD_BUDGET` | `2.50` | Default per-tenant daily spend cap in USD |
-| `GATEWAY_ADMIN_KEY` | _(empty)_ | When set, protects `/api/*` and `/metrics` via `X-Admin-Key` or `Authorization: Bearer` |
+| `GATEWAY_ADMIN_KEY` | _(empty)_ | Optional admin key protecting `/api/*` and `/metrics` |
 | `GATEWAY_ALLOWED_ORIGINS` | _(empty)_ | Comma-separated CORS origin allowlist (empty = same-origin only) |
 
-## Local Development & Verification
+## Verification
 
 ```bash
-# Backend checks & race tests
-go vet ./...
-go test -race -v ./...
-go build -o /tmp/gateway ./cmd/gateway
-
-# Dashboard typecheck & build
-cd web && npm install && npm run typecheck && npm run build
+go vet ./... && go test -race ./...
+cd web && npm ci && npm run typecheck && npm run build
 ```
-
-Run `/tmp/gateway` from the repository root so it serves the compiled `web/dist` bundle on `http://localhost:8088`.
 
 ## License
 
