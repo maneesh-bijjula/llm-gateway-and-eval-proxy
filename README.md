@@ -92,10 +92,16 @@ Uses [`render.yaml`](render.yaml) to run the multi-stage Docker image with healt
 
 ### Option 2: Prebuilt GHCR Container Image
 
-Every push to `main` publishes a container image to GitHub Container Registry via [`.github/workflows/deploy.yml`](.github/workflows/deploy.yml):
+Every push to `main` publishes a container image to GitHub Container Registry via [`.github/workflows/deploy.yml`](.github/workflows/deploy.yml) (`latest` is only updated from `refs/heads/main`).
+
+New user-scoped GHCR packages default to **private** — either switch the package visibility to **Public** in GitHub → Packages settings, or authenticate first with a token holding `read:packages`:
 
 ```bash
-docker run --rm -p 8088:8088 ghcr.io/maneesh-bijjula/llm-gateway-and-eval-proxy:latest
+# If the package is still private:
+echo "$GH_TOKEN" | docker login ghcr.io -u maneesh-bijjula --password-stdin
+
+# Pull and run (bind to localhost by default):
+docker run --rm -p 127.0.0.1:8088:8088 ghcr.io/maneesh-bijjula/llm-gateway-and-eval-proxy:latest
 ```
 
 ## Configuration
@@ -113,6 +119,8 @@ Copy `.env.example` to `.env` to proxy real upstream providers:
 | `CACHE_SIMILARITY_THRESHOLD` | `0.72` | Cosine similarity threshold for semantic hits |
 | `DEFAULT_RPM_LIMIT` | `60` | Default per-tenant requests per minute |
 | `DEFAULT_DAILY_USD_BUDGET` | `2.50` | Default per-tenant daily spend cap in USD |
+| `GATEWAY_ADMIN_KEY` | _(empty)_ | When set, protects `/api/*` and `/metrics` via `X-Admin-Key` or `Authorization: Bearer` |
+| `GATEWAY_ALLOWED_ORIGINS` | _(empty)_ | Comma-separated CORS origin allowlist (empty = same-origin only) |
 
 ## Local Development & Verification
 

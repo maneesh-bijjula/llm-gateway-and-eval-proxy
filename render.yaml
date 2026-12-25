@@ -26,3 +26,7 @@ services:
         sync: false
       - key: FALLBACK_API_KEY
         sync: false
+      - key: GATEWAY_ADMIN_KEY
+        sync: false
+      - key: GATEWAY_ALLOWED_ORIGINS
+        sync: false
