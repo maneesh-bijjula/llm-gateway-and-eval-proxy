@@ -1,0 +1,22 @@
+services:
+  gateway:
+    build: .
+    ports:
+      - "127.0.0.1:8088:8088"
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      GATEWAY_PORT: "8088"
+      GATEWAY_DATA_DIR: /app/data
+    volumes:
+      - gateway_data:/app/data
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:8088/healthz"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+    restart: unless-stopped
+
+volumes:
+  gateway_data:

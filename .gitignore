@@ -1,0 +1,10 @@
+bin/
+data/
+web/node_modules/
+web/dist/
+internal/webui/dist/
+*.local
+.DS_Store
+.env
+.env.*
+!.env.example
