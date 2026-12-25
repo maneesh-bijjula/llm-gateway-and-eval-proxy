@@ -21,6 +21,8 @@ type Config struct {
 	DefaultRPMLimit      int
 	DefaultDailyBudget   float64
 	SimulatePrimaryFlaky bool
+	AdminAPIKey          string
+	AllowedOrigins       []string
 }
 
 // Load reads configuration from environment variables with safe local defaults.
@@ -39,7 +41,19 @@ func Load() Config {
 		DefaultRPMLimit:      getInt("DEFAULT_RPM_LIMIT", 60),
 		DefaultDailyBudget:   getFloat("DEFAULT_DAILY_USD_BUDGET", 2.50),
 		SimulatePrimaryFlaky: getBool("SIMULATE_PRIMARY_FLAKY", false),
+		AdminAPIKey:          strings.TrimSpace(os.Getenv("GATEWAY_ADMIN_KEY")),
+		AllowedOrigins:       splitCSV(os.Getenv("GATEWAY_ALLOWED_ORIGINS")),
 	}
+}
+
+func splitCSV(raw string) []string {
+	var out []string
+	for _, part := range strings.Split(raw, ",") {
+		if trimmed := strings.TrimSpace(part); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	return out
 }
 
 func getEnv(key, fallback string) string {

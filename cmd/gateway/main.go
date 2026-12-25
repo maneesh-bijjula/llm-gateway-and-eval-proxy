@@ -52,6 +52,10 @@ func main() {
 	}
 
 	srv := server.New(router, semCache, lim, st, webFS)
+	srv.SetAuth(cfg.AdminAPIKey, cfg.AllowedOrigins)
+	if cfg.AdminAPIKey == "" {
+		log.Println("WARNING: GATEWAY_ADMIN_KEY is unset; /api/* and /metrics are open for local demo use. Set GATEWAY_ADMIN_KEY before exposing publicly.")
+	}
 	httpServer := &http.Server{
 		Addr:              ":" + cfg.Port,
 		Handler:           srv.Handler(),

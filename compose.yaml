@@ -2,7 +2,7 @@ services:
   gateway:
     build: .
     ports:
-      - "8088:8088"
+      - "127.0.0.1:8088:8088"
     env_file:
       - path: .env
         required: false

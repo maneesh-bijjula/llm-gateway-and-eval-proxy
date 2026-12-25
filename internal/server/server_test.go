@@ -2,7 +2,9 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -10,6 +12,7 @@ import (
 	"time"
 
 	"github.com/maneesh-bijjula/llm-gateway-and-eval-proxy/internal/cache"
+	"github.com/maneesh-bijjula/llm-gateway-and-eval-proxy/internal/eval"
 	"github.com/maneesh-bijjula/llm-gateway-and-eval-proxy/internal/limiter"
 	"github.com/maneesh-bijjula/llm-gateway-and-eval-proxy/internal/models"
 	"github.com/maneesh-bijjula/llm-gateway-and-eval-proxy/internal/provider"
@@ -196,5 +199,161 @@ func TestConcurrentRequestsRaceFree(t *testing.T) {
 	}
 	for i := 0; i < 16; i++ {
 		<-done
+	}
+}
+
+type failingProvider struct{ delay time.Duration }
+
+func (f failingProvider) Name() string { return "always-fail" }
+func (f failingProvider) Complete(context.Context, models.ChatCompletionRequest) (models.ChatCompletionResponse, error) {
+	time.Sleep(f.delay)
+	return models.ChatCompletionResponse{}, errors.New("upstream down")
+}
+func (f failingProvider) Stream(context.Context, models.ChatCompletionRequest, func(string) error) (models.Usage, error) {
+	time.Sleep(f.delay)
+	return models.Usage{}, errors.New("stream down")
+}
+
+func TestTenantAndOptionsIsolateCache(t *testing.T) {
+	srv := newTestServer(50, 5.0)
+	h := srv.Handler()
+
+	tempLow := 0.1
+	tempHigh := 0.9
+	r1 := postChat(t, h, "tenant-a", models.ChatCompletionRequest{
+		Model:       "gpt-4o-mini",
+		Temperature: &tempLow,
+		MaxTokens:   100,
+		Messages:    []models.ChatMessage{{Role: "user", Content: "Explain Raft consensus algorithm"}},
+	})
+	if r1.Header().Get("X-Gateway-Cache") != "MISS" {
+		t.Fatalf("expected MISS for tenant-a, got %q", r1.Header().Get("X-Gateway-Cache"))
+	}
+
+	// Different tenant must NOT receive tenant-a's cached entry.
+	r2 := postChat(t, h, "tenant-b", models.ChatCompletionRequest{
+		Model:       "gpt-4o-mini",
+		Temperature: &tempLow,
+		MaxTokens:   100,
+		Messages:    []models.ChatMessage{{Role: "user", Content: "Explain Raft consensus algorithm"}},
+	})
+	if r2.Header().Get("X-Gateway-Cache") != "MISS" {
+		t.Fatalf("expected cross-tenant MISS for tenant-b, got %q", r2.Header().Get("X-Gateway-Cache"))
+	}
+
+	// Different temperature/max_tokens on same tenant must NOT hit cached entry.
+	r3 := postChat(t, h, "tenant-a", models.ChatCompletionRequest{
+		Model:       "gpt-4o-mini",
+		Temperature: &tempHigh,
+		MaxTokens:   400,
+		Messages:    []models.ChatMessage{{Role: "user", Content: "Explain Raft consensus algorithm"}},
+	})
+	if r3.Header().Get("X-Gateway-Cache") != "MISS" {
+		t.Fatalf("expected MISS when temperature/max_tokens differ, got %q", r3.Header().Get("X-Gateway-Cache"))
+	}
+}
+
+func TestFaultSimulationBypassesWarmCache(t *testing.T) {
+	srv := newTestServer(50, 5.0)
+	h := srv.Handler()
+
+	_ = postChat(t, h, "team-fault", models.ChatCompletionRequest{
+		Model:    "gpt-4o-mini",
+		Messages: []models.ChatMessage{{Role: "user", Content: "Explain transactional outbox pattern"}},
+	})
+	r2 := postChat(t, h, "team-fault", models.ChatCompletionRequest{
+		Model:         "gpt-4o-mini",
+		SimulateFault: "primary_500",
+		Messages:      []models.ChatMessage{{Role: "user", Content: "Explain transactional outbox pattern"}},
+	})
+	if r2.Header().Get("X-Gateway-Cache") != "BYPASS" {
+		t.Fatalf("expected BYPASS on fault simulation, got %q", r2.Header().Get("X-Gateway-Cache"))
+	}
+	if r2.Header().Get("X-Gateway-Provider") != "mock-fallback" {
+		t.Fatalf("expected mock-fallback after primary_500, got %q", r2.Header().Get("X-Gateway-Provider"))
+	}
+}
+
+func TestAllProviderStreamFailureReturns502(t *testing.T) {
+	router := provider.NewRouter([]provider.Provider{failingProvider{delay: 1 * time.Millisecond}})
+	srv := New(router, cache.New(false, time.Minute, 0.72, 10), limiter.New(10, 5.0), store.New(""), nil)
+	rr := postChat(t, srv.Handler(), "stream-fail", models.ChatCompletionRequest{
+		Model:    "gpt-4o-mini",
+		Stream:   true,
+		Messages: []models.ChatMessage{{Role: "user", Content: "hi"}},
+	})
+	if rr.Code != http.StatusBadGateway {
+		t.Fatalf("expected HTTP 502 on pre-token SSE failure, got %d body=%s", rr.Code, rr.Body.String())
+	}
+}
+
+func TestAdminAuthAndCORSAllowlist(t *testing.T) {
+	srv := newTestServer(50, 5.0)
+	srv.SetAuth("secret-admin-key", []string{"https://dashboard.example.com"})
+	h := srv.Handler()
+
+	// Unauthenticated admin request rejected.
+	req1 := httptest.NewRequest(http.MethodGet, "/api/traces", nil)
+	rr1 := httptest.NewRecorder()
+	h.ServeHTTP(rr1, req1)
+	if rr1.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without admin key, got %d", rr1.Code)
+	}
+
+	// Authenticated admin request allowed + CORS echoed only for allowlisted origin.
+	req2 := httptest.NewRequest(http.MethodGet, "/api/traces", nil)
+	req2.Header.Set("X-Admin-Key", "secret-admin-key")
+	req2.Header.Set("Origin", "https://dashboard.example.com")
+	rr2 := httptest.NewRecorder()
+	h.ServeHTTP(rr2, req2)
+	if rr2.Code != http.StatusOK {
+		t.Fatalf("expected 200 with admin key, got %d", rr2.Code)
+	}
+	if rr2.Header().Get("Access-Control-Allow-Origin") != "https://dashboard.example.com" {
+		t.Fatalf("unexpected CORS header: %q", rr2.Header().Get("Access-Control-Allow-Origin"))
+	}
+
+	// Disallowed origin gets no wildcard header.
+	req3 := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+	req3.Header.Set("Origin", "https://evil.example.com")
+	rr3 := httptest.NewRecorder()
+	h.ServeHTTP(rr3, req3)
+	if rr3.Header().Get("Access-Control-Allow-Origin") != "" {
+		t.Fatalf("expected empty CORS header for untrusted origin, got %q", rr3.Header().Get("Access-Control-Allow-Origin"))
+	}
+}
+
+func TestBearerTokenOverridesTenantHeader(t *testing.T) {
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	req.Header.Set("Authorization", "Bearer real-token-123")
+	req.Header.Set("X-Tenant-Key", "spoofed-tenant")
+	got := extractTenantKey(req)
+	if !strings.HasPrefix(got, "key-") {
+		t.Fatalf("expected bearer-derived key-*, got %q", got)
+	}
+}
+
+func TestBudgetReservationPreventsOverspend(t *testing.T) {
+	lim := limiter.New(100, 0.01)
+	if d := lim.CheckAndReserve("t1", 0.008); !d.Allowed {
+		t.Fatalf("expected first reservation to succeed, got %s", d.Reason)
+	}
+	if d := lim.CheckAndReserve("t1", 0.005); d.Allowed {
+		t.Fatalf("expected second concurrent reservation to be blocked by budget")
+	}
+	lim.SettleSpend("t1", 0.008, 0.002)
+	if d := lim.CheckAndReserve("t1", 0.005); !d.Allowed {
+		t.Fatalf("expected reservation to succeed after settling unused amount, got %s", d.Reason)
+	}
+}
+
+func TestEvalAvgLatencyIncludesFailures(t *testing.T) {
+	router := provider.NewRouter([]provider.Provider{failingProvider{delay: 15 * time.Millisecond}})
+	runner := eval.NewRunner(router)
+	run := runner.Run(context.Background(), "gpt-4o-mini", []models.EvalCase{
+		{ID: "c1", Name: "fail-1", Messages: []models.ChatMessage{{Role: "user", Content: "hi"}}},
+	})
+	if run.AvgLatencyMs < 10 {
+		t.Fatalf("expected failed case latency to be included in AvgLatencyMs, got %d", run.AvgLatencyMs)
 	}
 }

@@ -9,14 +9,15 @@ import (
 )
 
 type tenantState struct {
-	label          string
-	rpmLimit       int
-	windowStart    time.Time
-	windowCount    int
-	dailyBudgetUSD float64
-	spendDay       string
-	dailySpendUSD  float64
-	blockedCount   int64
+	label            string
+	rpmLimit         int
+	windowStart      time.Time
+	windowCount      int
+	dailyBudgetUSD   float64
+	spendDay         string
+	dailySpendUSD    float64
+	dailyReservedUSD float64
+	blockedCount     int64
 }
 
 // Manager enforces per-API-key fixed-window RPM rate limits and daily USD budgets.
@@ -71,12 +72,16 @@ func (m *Manager) getOrCreateLocked(key string, now time.Time) *tenantState {
 	if t.spendDay != curDay {
 		t.spendDay = curDay
 		t.dailySpendUSD = 0
+		t.dailyReservedUSD = 0
 	}
 	return t
 }
 
-// CheckAndReserve verifies RPM and budget guardrails atomically.
-func (m *Manager) CheckAndReserve(key string) Decision {
+// CheckAndReserve verifies RPM and atomically reserves estimatedUSD against the daily budget before upstream dispatch.
+func (m *Manager) CheckAndReserve(key string, estimatedUSD float64) Decision {
+	if estimatedUSD < 0 {
+		estimatedUSD = 0
+	}
 	now := time.Now().UTC()
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -95,29 +100,41 @@ func (m *Manager) CheckAndReserve(key string) Decision {
 			Reason:        fmt.Sprintf("RPM limit exceeded (%d/%d requests/min)", t.windowCount, t.rpmLimit),
 		}
 	}
-	if t.dailySpendUSD >= t.dailyBudgetUSD {
+	committed := t.dailySpendUSD + t.dailyReservedUSD
+	if committed >= t.dailyBudgetUSD || committed+estimatedUSD > t.dailyBudgetUSD {
 		t.blockedCount++
 		return Decision{
 			Allowed:       false,
 			StatusCode:    429,
 			RetryAfterSec: 60,
-			Reason:        fmt.Sprintf("Daily USD budget exhausted ($%.4f / $%.2f)", t.dailySpendUSD, t.dailyBudgetUSD),
+			Reason:        fmt.Sprintf("Daily USD budget exhausted or insufficient for request ($%.4f committed + $%.4f reserved / $%.2f)", t.dailySpendUSD, estimatedUSD, t.dailyBudgetUSD),
 		}
 	}
 	t.windowCount++
+	t.dailyReservedUSD += estimatedUSD
 	return Decision{Allowed: true}
 }
 
-// RecordSpend adds committed USD spend for a tenant key.
-func (m *Manager) RecordSpend(key string, usd float64) {
-	if usd <= 0 {
-		return
-	}
+// SettleSpend releases a previously reserved USD estimate and commits actual spend atomically.
+func (m *Manager) SettleSpend(key string, reservedUSD, actualUSD float64) {
 	now := time.Now().UTC()
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	t := m.getOrCreateLocked(key, now)
-	t.dailySpendUSD += usd
+	if reservedUSD > 0 {
+		t.dailyReservedUSD -= reservedUSD
+		if t.dailyReservedUSD < 0 {
+			t.dailyReservedUSD = 0
+		}
+	}
+	if actualUSD > 0 {
+		t.dailySpendUSD += actualUSD
+	}
+}
+
+// RecordSpend adds committed USD spend for a tenant key.
+func (m *Manager) RecordSpend(key string, usd float64) {
+	m.SettleSpend(key, 0, usd)
 }
 
 // UpdatePolicy updates RPM and daily USD budget for a tenant key.

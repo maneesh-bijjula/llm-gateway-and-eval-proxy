@@ -2,6 +2,7 @@ package server
 
 import (
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -20,13 +21,15 @@ import (
 
 // Server wires the OpenAI-compatible gateway, dashboard REST API, and Prometheus exporter.
 type Server struct {
-	router  *provider.Router
-	cache   *cache.SemanticCache
-	limiter *limiter.Manager
-	store   *store.Store
-	evals   *eval.Runner
-	webFS   fs.FS
-	mux     *http.ServeMux
+	router         *provider.Router
+	cache          *cache.SemanticCache
+	limiter        *limiter.Manager
+	store          *store.Store
+	evals          *eval.Runner
+	webFS          fs.FS
+	adminAPIKey    string
+	allowedOrigins map[string]struct{}
+	mux            *http.ServeMux
 }
 
 // New constructs a Server with all routes registered.
@@ -38,25 +41,49 @@ func New(
 	webFS fs.FS,
 ) *Server {
 	s := &Server{
-		router:  router,
-		cache:   semCache,
-		limiter: lim,
-		store:   st,
-		evals:   eval.NewRunner(router),
-		webFS:   webFS,
-		mux:     http.NewServeMux(),
+		router:         router,
+		cache:          semCache,
+		limiter:        lim,
+		store:          st,
+		evals:          eval.NewRunner(router),
+		webFS:          webFS,
+		allowedOrigins: make(map[string]struct{}),
+		mux:            http.NewServeMux(),
 	}
 	s.registerRoutes()
 	return s
 }
 
-// Handler returns the root HTTP handler with CORS headers for local Vite development.
+// SetAuth configures optional admin API key protection and explicit CORS origins.
+func (s *Server) SetAuth(adminAPIKey string, allowedOrigins []string) {
+	s.adminAPIKey = strings.TrimSpace(adminAPIKey)
+	s.allowedOrigins = make(map[string]struct{}, len(allowedOrigins))
+	for _, o := range allowedOrigins {
+		if trimmed := strings.TrimSpace(o); trimmed != "" {
+			s.allowedOrigins[trimmed] = struct{}{}
+		}
+	}
+}
+
+// Handler returns the root HTTP handler with allowlisted CORS headers.
 func (s *Server) Handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Access-Control-Allow-Origin", "*")
-		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Tenant-Key")
-		if r.Method == http.MethodOptions {
+		origin := strings.TrimSpace(r.Header.Get("Origin"))
+		if origin != "" {
+			if _, ok := s.allowedOrigins[origin]; ok {
+				w.Header().Set("Access-Control-Allow-Origin", origin)
+				w.Header().Set("Vary", "Origin")
+				w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
+				w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Tenant-Key, X-Admin-Key")
+				if r.Method == http.MethodOptions {
+					w.WriteHeader(http.StatusNoContent)
+					return
+				}
+			} else if r.Method == http.MethodOptions {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+		} else if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
@@ -64,21 +91,42 @@ func (s *Server) Handler() http.Handler {
 	})
 }
 
+func (s *Server) requireAdmin(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if s.adminAPIKey == "" {
+			next(w, r)
+			return
+		}
+		candidate := strings.TrimSpace(r.Header.Get("X-Admin-Key"))
+		if candidate == "" {
+			auth := strings.TrimSpace(r.Header.Get("Authorization"))
+			if strings.HasPrefix(strings.ToLower(auth), "bearer ") {
+				candidate = strings.TrimSpace(auth[7:])
+			}
+		}
+		if len(candidate) != len(s.adminAPIKey) || subtle.ConstantTimeCompare([]byte(candidate), []byte(s.adminAPIKey)) != 1 {
+			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": map[string]any{"message": "admin API key required"}})
+			return
+		}
+		next(w, r)
+	}
+}
+
 func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /healthz", s.handleHealth)
-	s.mux.HandleFunc("GET /metrics", s.handleMetrics)
+	s.mux.HandleFunc("GET /metrics", s.requireAdmin(s.handleMetrics))
 	s.mux.HandleFunc("GET /v1/models", s.handleModels)
 	s.mux.HandleFunc("POST /v1/chat/completions", s.handleChatCompletions)
 
-	s.mux.HandleFunc("GET /api/stats", s.handleStats)
-	s.mux.HandleFunc("GET /api/traces", s.handleListTraces)
-	s.mux.HandleFunc("POST /api/traces/{id}/promote", s.handlePromoteTrace)
-	s.mux.HandleFunc("GET /api/budgets", s.handleListBudgets)
-	s.mux.HandleFunc("PUT /api/budgets", s.handleUpdateBudget)
-	s.mux.HandleFunc("POST /api/cache/clear", s.handleClearCache)
-	s.mux.HandleFunc("GET /api/evals", s.handleListEvals)
-	s.mux.HandleFunc("POST /api/evals", s.handleCreateEval)
-	s.mux.HandleFunc("POST /api/evals/run", s.handleRunEvals)
+	s.mux.HandleFunc("GET /api/stats", s.requireAdmin(s.handleStats))
+	s.mux.HandleFunc("GET /api/traces", s.requireAdmin(s.handleListTraces))
+	s.mux.HandleFunc("POST /api/traces/{id}/promote", s.requireAdmin(s.handlePromoteTrace))
+	s.mux.HandleFunc("GET /api/budgets", s.requireAdmin(s.handleListBudgets))
+	s.mux.HandleFunc("PUT /api/budgets", s.requireAdmin(s.handleUpdateBudget))
+	s.mux.HandleFunc("POST /api/cache/clear", s.requireAdmin(s.handleClearCache))
+	s.mux.HandleFunc("GET /api/evals", s.requireAdmin(s.handleListEvals))
+	s.mux.HandleFunc("POST /api/evals", s.requireAdmin(s.handleCreateEval))
+	s.mux.HandleFunc("POST /api/evals/run", s.requireAdmin(s.handleRunEvals))
 
 	if s.webFS != nil {
 		fileServer := http.FileServer(http.FS(s.webFS))
@@ -158,9 +206,19 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	promptPreview := lastUserMessage(req.Messages)
 	spans := make([]models.TraceSpan, 0, 4)
 
-	// 1. Rate-limit & daily USD budget check.
+	// 1. Rate-limit & atomic daily USD budget reservation.
+	estPromptTok := 0
+	for _, m := range req.Messages {
+		estPromptTok += provider.EstimateTokens(m.Content)
+	}
+	estCompTok := req.MaxTokens
+	if estCompTok <= 0 {
+		estCompTok = 256
+	}
+	reservedUSD := provider.EstimateCostUSD(req.Model, estPromptTok, estCompTok)
+
 	limStart := time.Now()
-	decision := s.limiter.CheckAndReserve(tenantKey)
+	decision := s.limiter.CheckAndReserve(tenantKey, reservedUSD)
 	limStatus := "ok"
 	if !decision.Allowed {
 		limStatus = "error"
@@ -192,18 +250,38 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 2. Semantic cache lookup (exact SHA-256 -> cosine similarity).
+	settled := false
+	settle := func(actualUSD float64) {
+		if !settled {
+			settled = true
+			s.limiter.SettleSpend(tenantKey, reservedUSD, actualUSD)
+		}
+	}
+	defer func() {
+		settle(0)
+	}()
+
+	// 2. Tenant-isolated semantic cache lookup (bypassed on explicit bypass or fault injection).
+	bypassCache := req.CacheBypass || req.SimulateFault != ""
+	cacheScope := cache.CacheScope{
+		Tenant:      tenantKey,
+		Model:       req.Model,
+		Temperature: req.Temperature,
+		MaxTokens:   req.MaxTokens,
+	}
 	cacheOffset := time.Since(started).Milliseconds()
 	cacheStart := time.Now()
 	var hit cache.LookupResult
-	if req.CacheBypass {
+	if bypassCache {
 		hit = cache.LookupResult{Hit: false, Status: "BYPASS"}
 	} else {
-		hit = s.cache.Lookup(req.Model, req.Messages)
+		hit = s.cache.Lookup(cacheScope, req.Messages)
 	}
 	cacheSpanStatus := "miss"
 	detail := "no match"
-	if hit.Hit {
+	if bypassCache && req.SimulateFault != "" {
+		detail = "bypassed for fault simulation"
+	} else if hit.Hit {
 		cacheSpanStatus = "hit"
 		detail = fmt.Sprintf("%s (sim %.2f)", hit.Status, hit.Similarity)
 	}
@@ -216,6 +294,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	})
 
 	if hit.Hit {
+		settle(0)
 		w.Header().Set("X-Gateway-Cache", hit.Status)
 		w.Header().Set("X-Gateway-Trace-ID", traceID)
 		content := ""
@@ -259,18 +338,23 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": map[string]any{"message": "streaming unsupported"}})
 			return
 		}
-		w.Header().Set("Content-Type", "text/event-stream")
-		w.Header().Set("Cache-Control", "no-cache")
-		w.Header().Set("Connection", "keep-alive")
-		w.Header().Set("X-Gateway-Cache", hit.Status)
-		w.Header().Set("X-Gateway-Trace-ID", traceID)
 
+		// Defer SSE 200 headers until the first token arrives so pre-token upstream failures return HTTP 502.
+		headersSent := false
 		var full strings.Builder
 		usage, provName, failovers, ttft, upSpans, err := s.router.StreamWithFailover(
 			r.Context(),
 			req,
 			baseMs,
 			func(chunk string) error {
+				if !headersSent {
+					w.Header().Set("Content-Type", "text/event-stream")
+					w.Header().Set("Cache-Control", "no-cache")
+					w.Header().Set("Connection", "keep-alive")
+					w.Header().Set("X-Gateway-Cache", hit.Status)
+					w.Header().Set("X-Gateway-Trace-ID", traceID)
+					headersSent = true
+				}
 				full.WriteString(chunk)
 				payload := map[string]any{
 					"id":      traceID,
@@ -294,6 +378,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		spans = append(spans, upSpans...)
 		cost := provider.EstimateCostUSD(req.Model, usage.PromptTokens, usage.CompletionTokens)
 		if err != nil {
+			settle(cost)
 			s.store.AddTrace(models.Trace{
 				ID:             traceID,
 				CreatedAt:      started.UTC(),
@@ -310,14 +395,26 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 				TotalLatencyMs: time.Since(started).Milliseconds(),
 				Spans:          spans,
 			})
-			_, _ = fmt.Fprintf(w, "data: [DONE]\n\n")
+			if !headersSent {
+				writeJSON(w, http.StatusBadGateway, map[string]any{"error": map[string]any{"message": err.Error(), "type": "upstream_error"}})
+				return
+			}
+			errPayload, _ := json.Marshal(map[string]any{"error": map[string]any{"message": err.Error(), "type": "upstream_error"}})
+			_, _ = fmt.Fprintf(w, "event: error\ndata: %s\n\ndata: [DONE]\n\n", errPayload)
 			flusher.Flush()
 			return
+		}
+		if !headersSent {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.Header().Set("Cache-Control", "no-cache")
+			w.Header().Set("Connection", "keep-alive")
+			w.Header().Set("X-Gateway-Cache", hit.Status)
+			w.Header().Set("X-Gateway-Trace-ID", traceID)
 		}
 		_, _ = fmt.Fprintf(w, "data: [DONE]\n\n")
 		flusher.Flush()
 
-		s.limiter.RecordSpend(tenantKey, cost)
+		settle(cost)
 		content := full.String()
 		cachedResp := models.ChatCompletionResponse{
 			ID:      traceID,
@@ -331,8 +428,8 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 			}},
 			Usage: usage,
 		}
-		if !req.CacheBypass {
-			s.cache.Store(req.Model, req.Messages, cachedResp, cost)
+		if !bypassCache {
+			s.cache.Store(cacheScope, req.Messages, cachedResp, cost)
 		}
 		s.store.AddTrace(models.Trace{
 			ID:              traceID,
@@ -360,6 +457,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	resp, provName, failovers, upSpans, err := s.router.CompleteWithFailover(r.Context(), req, baseMs)
 	spans = append(spans, upSpans...)
 	if err != nil {
+		settle(0)
 		s.store.AddTrace(models.Trace{
 			ID:             traceID,
 			CreatedAt:      started.UTC(),
@@ -380,9 +478,9 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	}
 
 	cost := provider.EstimateCostUSD(req.Model, resp.Usage.PromptTokens, resp.Usage.CompletionTokens)
-	s.limiter.RecordSpend(tenantKey, cost)
-	if !req.CacheBypass {
-		s.cache.Store(req.Model, req.Messages, resp, cost)
+	settle(cost)
+	if !bypassCache {
+		s.cache.Store(cacheScope, req.Messages, resp, cost)
 	}
 	content := ""
 	if len(resp.Choices) > 0 {
@@ -547,9 +645,8 @@ func (s *Server) handleMetrics(w http.ResponseWriter, _ *http.Request) {
 }
 
 func extractTenantKey(r *http.Request) string {
-	if explicit := strings.TrimSpace(r.Header.Get("X-Tenant-Key")); explicit != "" {
-		return explicit
-	}
+	// Derive tenant identity from Authorization: Bearer first so authenticated callers
+	// cannot override their quota bucket via a spoofed X-Tenant-Key header.
 	auth := strings.TrimSpace(r.Header.Get("Authorization"))
 	if strings.HasPrefix(strings.ToLower(auth), "bearer ") {
 		raw := strings.TrimSpace(auth[7:])
@@ -557,6 +654,9 @@ func extractTenantKey(r *http.Request) string {
 			sum := sha256.Sum256([]byte(raw))
 			return "key-" + hex.EncodeToString(sum[:4])
 		}
+	}
+	if explicit := strings.TrimSpace(r.Header.Get("X-Tenant-Key")); explicit != "" {
+		return explicit
 	}
 	return "demo-default"
 }

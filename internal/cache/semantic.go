@@ -3,8 +3,10 @@ package cache
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"math"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -20,10 +22,28 @@ var stopWords = map[string]struct{}{
 	"you": {}, "could": {}, "would": {}, "about": {}, "this": {}, "that": {}, "it": {},
 }
 
+// CacheScope isolates cache entries by tenant, model, and response-shaping parameters.
+type CacheScope struct {
+	Tenant      string
+	Model       string
+	Temperature *float64
+	MaxTokens   int
+}
+
+func (s CacheScope) paramsKey() string {
+	temp := "unset"
+	if s.Temperature != nil {
+		temp = strconv.FormatFloat(*s.Temperature, 'f', -1, 64)
+	}
+	return fmt.Sprintf("t=%s|m=%d", temp, s.MaxTokens)
+}
+
 // Entry stores a cached completion response plus its normalized embedding vector.
 type Entry struct {
 	Key        string
+	Tenant     string
 	Model      string
+	ParamsKey  string
 	ExactHash  string
 	Vector     map[string]float64
 	Response   models.ChatCompletionResponse
@@ -69,14 +89,15 @@ func New(enabled bool, ttl time.Duration, threshold float64, maxEntries int) *Se
 	}
 }
 
-// Lookup searches for an exact hash match first, then falls back to cosine similarity within the same model.
-func (c *SemanticCache) Lookup(model string, messages []models.ChatMessage) LookupResult {
+// Lookup searches for an exact hash match first, then falls back to cosine similarity within the same tenant, model, and options.
+func (c *SemanticCache) Lookup(scope CacheScope, messages []models.ChatMessage) LookupResult {
 	if !c.enabled {
 		return LookupResult{Hit: false, Status: "BYPASS"}
 	}
 
+	paramsKey := scope.paramsKey()
 	promptText := flattenPrompt(messages)
-	exact := hashKey(model, promptText)
+	exact := hashKey(scope.Tenant, scope.Model, paramsKey, promptText)
 	vec := embedText(promptText)
 	now := time.Now()
 
@@ -98,7 +119,7 @@ func (c *SemanticCache) Lookup(model string, messages []models.ChatMessage) Look
 	var best *Entry
 	bestSim := 0.0
 	for _, e := range c.entries {
-		if e.Model != model {
+		if e.Tenant != scope.Tenant || e.Model != scope.Model || e.ParamsKey != paramsKey {
 			continue
 		}
 		sim := cosineSimilarity(vec, e.Vector)
@@ -120,13 +141,14 @@ func (c *SemanticCache) Lookup(model string, messages []models.ChatMessage) Look
 	return LookupResult{Hit: false, Status: "MISS"}
 }
 
-// Store adds or refreshes a cached response.
-func (c *SemanticCache) Store(model string, messages []models.ChatMessage, resp models.ChatCompletionResponse, costUSD float64) {
+// Store adds or refreshes a tenant-scoped cached response.
+func (c *SemanticCache) Store(scope CacheScope, messages []models.ChatMessage, resp models.ChatCompletionResponse, costUSD float64) {
 	if !c.enabled {
 		return
 	}
+	paramsKey := scope.paramsKey()
 	promptText := flattenPrompt(messages)
-	exact := hashKey(model, promptText)
+	exact := hashKey(scope.Tenant, scope.Model, paramsKey, promptText)
 	now := time.Now()
 
 	c.mu.Lock()
@@ -147,7 +169,9 @@ func (c *SemanticCache) Store(model string, messages []models.ChatMessage, resp 
 
 	entry := &Entry{
 		Key:        exact,
-		Model:      model,
+		Tenant:     scope.Tenant,
+		Model:      scope.Model,
+		ParamsKey:  paramsKey,
 		ExactHash:  exact,
 		Vector:     embedText(promptText),
 		Response:   resp,
@@ -216,8 +240,8 @@ func flattenPrompt(messages []models.ChatMessage) string {
 	return b.String()
 }
 
-func hashKey(model, text string) string {
-	sum := sha256.Sum256([]byte(model + "\x00" + strings.ToLower(strings.TrimSpace(text))))
+func hashKey(tenant, model, paramsKey, text string) string {
+	sum := sha256.Sum256([]byte(tenant + "\x00" + model + "\x00" + paramsKey + "\x00" + strings.ToLower(strings.TrimSpace(text))))
 	return hex.EncodeToString(sum[:])
 }
 

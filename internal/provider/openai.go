@@ -36,9 +36,28 @@ func NewOpenAIProvider(name, baseURL, apiKey string) *OpenAIProvider {
 
 func (p *OpenAIProvider) Name() string { return p.name }
 
+// upstreamChatRequest strips gateway-only control fields (x_cache_bypass, x_simulate_fault)
+// before forwarding payloads to OpenAI-compatible upstream providers.
+type upstreamChatRequest struct {
+	Model       string               `json:"model"`
+	Messages    []models.ChatMessage `json:"messages"`
+	Stream      bool                 `json:"stream,omitempty"`
+	Temperature *float64             `json:"temperature,omitempty"`
+	MaxTokens   int                  `json:"max_tokens,omitempty"`
+}
+
+func toUpstreamRequest(req models.ChatCompletionRequest, stream bool) upstreamChatRequest {
+	return upstreamChatRequest{
+		Model:       req.Model,
+		Messages:    req.Messages,
+		Stream:      stream,
+		Temperature: req.Temperature,
+		MaxTokens:   req.MaxTokens,
+	}
+}
+
 func (p *OpenAIProvider) Complete(ctx context.Context, req models.ChatCompletionRequest) (models.ChatCompletionResponse, error) {
-	req.Stream = false
-	body, err := json.Marshal(req)
+	body, err := json.Marshal(toUpstreamRequest(req, false))
 	if err != nil {
 		return models.ChatCompletionResponse{}, err
 	}
@@ -69,8 +88,7 @@ func (p *OpenAIProvider) Complete(ctx context.Context, req models.ChatCompletion
 }
 
 func (p *OpenAIProvider) Stream(ctx context.Context, req models.ChatCompletionRequest, onToken func(chunk string) error) (models.Usage, error) {
-	req.Stream = true
-	body, err := json.Marshal(req)
+	body, err := json.Marshal(toUpstreamRequest(req, true))
 	if err != nil {
 		return models.Usage{}, err
 	}

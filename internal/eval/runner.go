@@ -42,6 +42,7 @@ func (r *Runner) Run(ctx context.Context, candidateModel string, cases []models.
 			Messages: tc.Messages,
 		}, 0)
 		dur := time.Since(start).Milliseconds()
+		totalLat += dur
 		res := models.EvalResult{
 			CaseID:    tc.ID,
 			CaseName:  tc.Name,
@@ -102,7 +103,6 @@ func (r *Runner) Run(ctx context.Context, candidateModel string, cases []models.
 			run.PassedCases++
 		}
 		run.TotalCostUSD += res.CostUSD
-		totalLat += dur
 		run.Results = append(run.Results, res)
 	}
 
