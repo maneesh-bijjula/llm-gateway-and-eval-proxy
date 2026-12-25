@@ -54,7 +54,7 @@ func main() {
 	srv := server.New(router, semCache, lim, st, webFS)
 	srv.SetAuth(cfg.AdminAPIKey, cfg.AllowedOrigins)
 	if cfg.AdminAPIKey == "" {
-		log.Println("WARNING: GATEWAY_ADMIN_KEY is unset; /api/* and /metrics are open for local demo use. Set GATEWAY_ADMIN_KEY before exposing publicly.")
+		log.Println("WARNING: GATEWAY_ADMIN_KEY is unset; /api/* and /metrics are open. Set GATEWAY_ADMIN_KEY to restrict access.")
 	}
 	httpServer := &http.Server{
 		Addr:              ":" + cfg.Port,
@@ -63,7 +63,7 @@ func main() {
 	}
 
 	go func() {
-		log.Printf("LLM Gateway listening on http://localhost:%s (providers: %v)", cfg.Port, router.Names())
+		log.Printf("LLM Gateway listening on :%s (providers: %v)", cfg.Port, router.Names())
 		if err := httpServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			log.Fatalf("server error: %v", err)
 		}

@@ -192,7 +192,7 @@ export default function App() {
         setEvalRuns(data.runs ?? []);
       }
     } catch {
-      flash('err', 'Unable to reach gateway backend on :8088');
+      flash('err', 'Unable to reach gateway backend');
     } finally {
       setLoading(false);
     }
