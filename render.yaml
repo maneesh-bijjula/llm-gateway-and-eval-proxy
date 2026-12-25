@@ -1,0 +1,32 @@
+services:
+  - type: web
+    name: llm-gateway-and-eval-proxy
+    runtime: docker
+    plan: free
+    region: oregon
+    autoDeploy: true
+    healthCheckPath: /healthz
+    envVars:
+      - key: GATEWAY_DATA_DIR
+        value: /app/data
+      - key: CACHE_ENABLED
+        value: "true"
+      - key: CACHE_SIMILARITY_THRESHOLD
+        value: "0.72"
+      - key: DEFAULT_RPM_LIMIT
+        value: "60"
+      - key: DEFAULT_DAILY_USD_BUDGET
+        value: "2.50"
+      # Optional: add real upstream credentials in the Render dashboard.
+      - key: OPENAI_API_KEY
+        sync: false
+      - key: OPENAI_BASE_URL
+        value: https://api.openai.com/v1
+      - key: FALLBACK_BASE_URL
+        sync: false
+      - key: FALLBACK_API_KEY
+        sync: false
+      - key: GATEWAY_ADMIN_KEY
+        sync: false
+      - key: GATEWAY_ALLOWED_ORIGINS
+        sync: false

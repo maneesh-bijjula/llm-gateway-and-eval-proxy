@@ -80,21 +80,47 @@ curl -si http://localhost:8088/v1/chat/completions \
 curl -s http://localhost:8088/metrics
 ```
 
+## Deploy
+
+Because the gateway includes a live **Go HTTP/SSE backend** (not a static site), deploy it as a container rather than GitHub Pages:
+
+### Option 1: One-Click Render (Free HTTPS URL)
+
+[![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy?repo=https://github.com/maneesh-bijjula/llm-gateway-and-eval-proxy)
+
+Uses [`render.yaml`](render.yaml) to run the multi-stage Docker image with health checks on `/healthz`. Works immediately in deterministic demo mode without API keys, or configure `OPENAI_API_KEY` in the Render dashboard. Note: Render's free tier sleeps after inactivity and uses ephemeral local disk, so `data/evals.json` resets on cold restarts unless a persistent disk is attached.
+
+### Option 2: Prebuilt GHCR Container Image
+
+Every push to `main` publishes a container image to GitHub Container Registry via [`.github/workflows/deploy.yml`](.github/workflows/deploy.yml) (`latest` is only updated from `refs/heads/main`).
+
+New user-scoped GHCR packages default to **private** — either switch the package visibility to **Public** in GitHub → Packages settings, or authenticate first with a token holding `read:packages`:
+
+```bash
+# If the package is still private:
+echo "$GH_TOKEN" | docker login ghcr.io -u maneesh-bijjula --password-stdin
+
+# Pull and run (bind to localhost by default):
+docker run --rm -p 127.0.0.1:8088:8088 ghcr.io/maneesh-bijjula/llm-gateway-and-eval-proxy:latest
+```
+
 ## Configuration
 
 Copy `.env.example` to `.env` to proxy real upstream providers:
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `GATEWAY_PORT` | `8088` | HTTP listen port |
+| `GATEWAY_PORT` | `PORT` or `8088` | HTTP listen port (falls back to cloud-injected `PORT`) |
 | `GATEWAY_DATA_DIR` | `./data` | Persistence directory for `evals.json` and `runs.json` |
 | `OPENAI_API_KEY` | _(empty)_ | Primary OpenAI-compatible key (empty = built-in deterministic mock) |
 | `OPENAI_BASE_URL` | `https://api.openai.com/v1` | Primary upstream base URL |
 | `FALLBACK_BASE_URL` | _(empty)_ | Optional fallback OpenAI-compatible upstream URL |
 | `FALLBACK_API_KEY` | _(empty)_ | API key for fallback upstream |
-| `CACHE_THRESHOLD` | `0.72` | Cosine similarity threshold for semantic hits |
-| `DEFAULT_RPM_LIMIT` | `30` | Default per-tenant requests per minute |
-| `DEFAULT_DAILY_USD_BUDGET` | `5.00` | Default per-tenant daily spend cap in USD |
+| `CACHE_SIMILARITY_THRESHOLD` | `0.72` | Cosine similarity threshold for semantic hits |
+| `DEFAULT_RPM_LIMIT` | `60` | Default per-tenant requests per minute |
+| `DEFAULT_DAILY_USD_BUDGET` | `2.50` | Default per-tenant daily spend cap in USD |
+| `GATEWAY_ADMIN_KEY` | _(empty)_ | When set, protects `/api/*` and `/metrics` via `X-Admin-Key` or `Authorization: Bearer` |
+| `GATEWAY_ALLOWED_ORIGINS` | _(empty)_ | Comma-separated CORS origin allowlist (empty = same-origin only) |
 
 ## Local Development & Verification
 
