@@ -14,7 +14,7 @@ A zero-dependency **Go** OpenAI-compatible reverse proxy and **React/TypeScript*
 
 ```mermaid
 flowchart LR
-    Client["App / OpenAI SDK"] --> Proxy["Go Gateway (:8088)\n/v1/chat/completions"]
+    Client["App / OpenAI SDK"] --> Proxy["Go Gateway\n/v1/chat/completions"]
     Proxy --> Guard["Budget Guard\nRPM + Atomic USD Reservation"]
     Guard --> Cache["Semantic Cache\nTenant-Scoped · Cosine Similarity"]
     Cache -- "Hit" --> Client
@@ -32,18 +32,16 @@ flowchart LR
 - **Automatic multi-provider failover:** routes across an ordered upstream chain and strips gateway-only control fields (`x_cache_bypass`, `x_simulate_fault`) before forwarding to external OpenAI-compatible providers. Fault-injected requests always bypass cache lookup and storage.
 - **Atomic rate limits & daily USD budgets:** reserves estimated cost pre-flight and reconciles actual spend on completion, cache hit, or failure — preventing concurrent bursts from exceeding daily caps. Derives tenant identity from `Authorization: Bearer` first so callers cannot spoof `X-Tenant-Key`.
 - **Trace-to-eval replay loop:** inspects per-request span waterfalls (`budget_guard` → `semantic_cache` → `upstream_*`), promotes any production trace into a golden eval case, and replays the suite against candidate models with substring, JSON validity, latency, and cost-delta checks.
-- **Security & observability:** optional constant-time `GATEWAY_ADMIN_KEY` guard for `/api/*` and `/metrics`, strict CORS origin allowlisting (`GATEWAY_ALLOWED_ORIGINS`), localhost-bound Docker Compose defaults, and Prometheus metrics (`gateway_requests_total`, `gateway_cache_hits_total`, `gateway_failovers_total`, `gateway_rate_limited_total`, `gateway_cost_usd_total`, `gateway_saved_usd_total`, `gateway_avg_ttft_ms`).
+- **Security & observability:** optional constant-time `GATEWAY_ADMIN_KEY` guard for `/api/*` and `/metrics`, strict CORS origin allowlisting (`GATEWAY_ALLOWED_ORIGINS`), and Prometheus metrics (`gateway_requests_total`, `gateway_cache_hits_total`, `gateway_failovers_total`, `gateway_rate_limited_total`, `gateway_cost_usd_total`, `gateway_saved_usd_total`, `gateway_avg_ttft_ms`).
 - **Zero external Go dependencies** (standard library only), multi-stage Alpine Docker build, and race-tested CI pipeline.
 
-## Quick Start
+## Try It Live
 
-```bash
-git clone https://github.com/maneesh-bijjula/llm-gateway-and-eval-proxy.git
-cd llm-gateway-and-eval-proxy
-docker compose up --build
-```
+The gateway runs publicly in deterministic demo mode (no API keys required):
 
-Open [http://localhost:8088](http://localhost:8088) for the observability dashboard. Runs immediately in deterministic demo mode with no API keys required.
+- **Dashboard:** [https://llm-gateway-and-eval-proxy.onrender.com](https://llm-gateway-and-eval-proxy.onrender.com)
+- **OpenAI Base URL:** `https://llm-gateway-and-eval-proxy.onrender.com/v1`
+- **Prometheus Metrics:** [https://llm-gateway-and-eval-proxy.onrender.com/metrics](https://llm-gateway-and-eval-proxy.onrender.com/metrics)
 
 ### Drop-in OpenAI SDK Example
 
@@ -51,7 +49,7 @@ Open [http://localhost:8088](http://localhost:8088) for the observability dashbo
 from openai import OpenAI
 
 client = OpenAI(
-    base_url="http://localhost:8088/v1",
+    base_url="https://llm-gateway-and-eval-proxy.onrender.com/v1",
     api_key="demo-tenant-key",
 )
 
@@ -62,26 +60,34 @@ resp = client.chat.completions.create(
 print(resp.choices[0].message.content)
 ```
 
-### curl Smoke Test
+### curl Examples
 
 ```bash
-# 1. Seed cache (X-Gateway-Cache: MISS)
-curl -si http://localhost:8088/v1/chat/completions \
+# 1. Seed cache (x-gateway-cache: MISS)
+curl -si https://llm-gateway-and-eval-proxy.onrender.com/v1/chat/completions \
   -H "Content-Type: application/json" \
   -H "X-Tenant-Key: demo-default" \
   -d '{"model":"gpt-4o-mini","messages":[{"role":"user","content":"Explain Raft consensus algorithm"}]}' | grep -i x-gateway-
 
-# 2. Paraphrased query hits semantic cache (X-Gateway-Cache: HIT_SEMANTIC)
-curl -si http://localhost:8088/v1/chat/completions \
+# 2. Paraphrased query hits semantic cache (x-gateway-cache: HIT_SEMANTIC)
+curl -si https://llm-gateway-and-eval-proxy.onrender.com/v1/chat/completions \
   -H "Content-Type: application/json" \
   -H "X-Tenant-Key: demo-default" \
   -d '{"model":"gpt-4o-mini","messages":[{"role":"user","content":"Please explain the Raft consensus algorithm?"}]}' | grep -i x-gateway-
 
-# 3. Simulated primary failure fails over cleanly (X-Gateway-Provider: mock-fallback)
-curl -si http://localhost:8088/v1/chat/completions \
+# 3. Simulated primary failure fails over cleanly (x-gateway-provider: mock-fallback)
+curl -si https://llm-gateway-and-eval-proxy.onrender.com/v1/chat/completions \
   -H "Content-Type: application/json" \
   -H "X-Tenant-Key: demo-default" \
   -d '{"model":"gpt-4o-mini","x_simulate_fault":"primary_500","messages":[{"role":"user","content":"Explain Raft consensus algorithm"}]}' | grep -i x-gateway-
+```
+
+## Run Locally
+
+```bash
+git clone https://github.com/maneesh-bijjula/llm-gateway-and-eval-proxy.git
+cd llm-gateway-and-eval-proxy
+docker compose up --build
 ```
 
 ## Configuration
