@@ -100,6 +100,41 @@ curl -si http://localhost:8088/v1/chat/completions \
 | `GATEWAY_ADMIN_KEY` | _(empty)_ | Optional admin key protecting `/api/*` and `/metrics` |
 | `GATEWAY_ALLOWED_ORIGINS` | _(empty)_ | Comma-separated CORS origin allowlist (empty = same-origin only) |
 
+## Benchmarks
+
+Measured locally on **Apple M3** (`darwin/arm64`, Go 1.27.5) with **500 distinct warm cache entries** (`go test -race` passing). HTTP proxy benchmarks exercise the full in-process handler stack (`httptest`: JSON decode, atomic RPM/USD budget guard, tenant-isolated cache, trace recording, and response write; excludes network/TLS and upstream LLM API time).
+
+### Before vs. After Cache Optimization
+
+| Benchmark (500 cache entries) | Baseline | Optimized | Speedup |
+| --- | ---: | ---: | ---: |
+| `ExactLookup` (cache package) | `5,363 ns/op` · `4,335 B` · `52 allocs` | **`363 ns/op`** · `464 B` · `13 allocs` | **14.8× faster** (9.3× less alloc) |
+| `SemanticLookup` (shared `"Explain"` prefix) | `224,331 ns/op` · `4,539 B` · `53 allocs` | **`3,846 ns/op`** · `3,458 B` · `48 allocs` | **58.3× faster** |
+| `SemanticLookupMiss` | `323,535 ns/op` · `4,742 B` · `74 allocs` | **`4,366 ns/op`** · `3,594 B` · `70 allocs` | **74.1× faster** |
+| `ProxyExactCacheHit` (full HTTP stack) | `14,744 ns/op` · `100 allocs` | **`9,001 ns/op`** · `60 allocs` | **1.6× faster** (40% fewer allocs) |
+| `ProxySemanticCacheHit` (full HTTP stack) | `243,379 ns/op` | **`13,747 ns/op`** | **17.7× faster** |
+
+### Concurrent Latency & Throughput (`n = 2,000`, 500 cache entries)
+
+| Workload | Workers | `p50` | `p95` | `p99` | Throughput |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Exact cache hit (before → after) | 1 | `10.8 µs` → **`6.1 µs`** | `50.1 µs` → `35.5 µs` | `86.0 µs` → `70.8 µs` | `59,014` → **`88,078 req/s`** |
+| Exact cache hit (before → after) | 16 | `33.9 µs` → **`12.3 µs`** | `767.8 µs` → `749.0 µs` | `1.19 ms` → `1.30 ms` | `77,840` → **`110,458 req/s`** |
+| Semantic cache hit (before → after) | 1 | `245.2 µs` → **`8.3 µs`** | `269.2 µs` → `38.2 µs` | `462.3 µs` → `64.0 µs` | `4,012` → **`73,273 req/s`** |
+| Semantic cache hit (before → after) | 16 | `3.89 ms` → **`23.0 µs`** | `4.20 ms` → `777.4 µs` | `4.30 ms` → `1.23 ms` | `4,039` → **`84,466 req/s`** |
+
+**What changed:**
+- Short-circuited exact SHA-256 hits under `RLock` before tokenization/embedding, with atomic LRU timestamp updates (`sync/atomic.Int64`) so concurrent reads never block on a write lock.
+- Replaced the global `O(N)` entry scan with tenant/model/option-partitioned inverted token indexes, ordering query posting lists rarest-first to skip boilerplate high-DF terms (e.g. `"explain"`).
+- Replaced regex/lowercase string allocations with a single-pass ASCII tokenizer and lazy TTL checks on read.
+
+Reproduce anytime:
+
+```bash
+go test -run '^$' -bench=. -benchmem ./internal/cache ./internal/server
+go test -v -run TestLatencyPercentilesSummary ./internal/server
+```
+
 ## Verification
 
 ```bash
