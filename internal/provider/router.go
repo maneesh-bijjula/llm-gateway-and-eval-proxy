@@ -60,7 +60,9 @@ func (r *Router) CompleteWithFailover(
 				Status:     "error",
 				Detail:     lastErr.Error(),
 			})
-			failovers++
+			if i < len(r.chain)-1 {
+				failovers++
+			}
 			continue
 		}
 
@@ -129,7 +131,9 @@ func (r *Router) StreamWithFailover(
 				Status:     "error",
 				Detail:     lastErr.Error(),
 			})
-			failovers++
+			if i < len(r.chain)-1 {
+				failovers++
+			}
 			continue
 		}
 

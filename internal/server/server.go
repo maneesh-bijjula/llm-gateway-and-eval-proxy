@@ -5,10 +5,16 @@ import (
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"io/fs"
+	"log"
 	"net/http"
+	"sort"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/maneesh-bijjula/llm-gateway-and-eval-proxy/internal/cache"
@@ -18,6 +24,33 @@ import (
 	"github.com/maneesh-bijjula/llm-gateway-and-eval-proxy/internal/provider"
 	"github.com/maneesh-bijjula/llm-gateway-and-eval-proxy/internal/store"
 )
+
+// Version is reported on /healthz and OpenAPI metadata.
+const Version = "1.0.0"
+
+var httpBuckets = []float64{0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0}
+
+type httpMetricKey struct {
+	method string
+	path   string
+	status int
+}
+
+type statusRecorder struct {
+	http.ResponseWriter
+	status int
+}
+
+func (sr *statusRecorder) WriteHeader(code int) {
+	sr.status = code
+	sr.ResponseWriter.WriteHeader(code)
+}
+
+func (sr *statusRecorder) Flush() {
+	if f, ok := sr.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
 
 // Server wires the OpenAI-compatible gateway, dashboard REST API, and Prometheus exporter.
 type Server struct {
@@ -29,6 +62,14 @@ type Server struct {
 	webFS          fs.FS
 	adminAPIKey    string
 	allowedOrigins map[string]struct{}
+	accessLog      bool
+	traceSeq       atomic.Uint64
+	reqSeq         atomic.Uint64
+	metricsMu      sync.Mutex
+	httpTotal      map[httpMetricKey]int64
+	httpBuckets    []int64
+	httpSum        float64
+	httpCount      int64
 	mux            *http.ServeMux
 }
 
@@ -48,10 +89,17 @@ func New(
 		evals:          eval.NewRunner(router),
 		webFS:          webFS,
 		allowedOrigins: make(map[string]struct{}),
+		httpTotal:      make(map[httpMetricKey]int64),
+		httpBuckets:    make([]int64, len(httpBuckets)),
 		mux:            http.NewServeMux(),
 	}
 	s.registerRoutes()
 	return s
+}
+
+// SetAccessLog enables structured JSON access logging per request.
+func (s *Server) SetAccessLog(enabled bool) {
+	s.accessLog = enabled
 }
 
 // SetAuth configures optional admin API key protection and explicit CORS origins.
@@ -65,30 +113,80 @@ func (s *Server) SetAuth(adminAPIKey string, allowedOrigins []string) {
 	}
 }
 
-// Handler returns the root HTTP handler with allowlisted CORS headers.
+// Handler returns the root HTTP handler with allowlisted CORS, request IDs, and HTTP metrics.
 func (s *Server) Handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		started := time.Now()
+		reqID := strings.TrimSpace(r.Header.Get("X-Request-Id"))
+		if reqID == "" {
+			reqID = fmt.Sprintf("req-%d-%d", started.UnixNano(), s.reqSeq.Add(1))
+		}
+		w.Header().Set("X-Request-Id", reqID)
+
+		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+		defer func() {
+			dur := time.Since(started)
+			path := normalizeMetricPath(r.URL.Path)
+			s.observeHTTP(r.Method, path, rec.status, dur.Seconds())
+			if s.accessLog {
+				entry, _ := json.Marshal(map[string]any{
+					"ts":          started.UTC().Format(time.RFC3339Nano),
+					"request_id":  reqID,
+					"method":      r.Method,
+					"path":        path,
+					"status":      rec.status,
+					"duration_ms": float64(dur.Microseconds()) / 1000.0,
+				})
+				log.Println(string(entry))
+			}
+		}()
+
 		origin := strings.TrimSpace(r.Header.Get("Origin"))
 		if origin != "" {
 			if _, ok := s.allowedOrigins[origin]; ok {
-				w.Header().Set("Access-Control-Allow-Origin", origin)
-				w.Header().Set("Vary", "Origin")
-				w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
-				w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Tenant-Key, X-Admin-Key")
+				rec.Header().Set("Access-Control-Allow-Origin", origin)
+				rec.Header().Set("Vary", "Origin")
+				rec.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
+				rec.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Tenant-Key, X-Admin-Key, X-Request-Id")
 				if r.Method == http.MethodOptions {
-					w.WriteHeader(http.StatusNoContent)
+					rec.WriteHeader(http.StatusNoContent)
 					return
 				}
 			} else if r.Method == http.MethodOptions {
-				w.WriteHeader(http.StatusForbidden)
+				rec.WriteHeader(http.StatusForbidden)
 				return
 			}
 		} else if r.Method == http.MethodOptions {
-			w.WriteHeader(http.StatusNoContent)
+			rec.WriteHeader(http.StatusNoContent)
 			return
 		}
-		s.mux.ServeHTTP(w, r)
+		s.mux.ServeHTTP(rec, r)
 	})
+}
+
+func (s *Server) observeHTTP(method, path string, status int, durS float64) {
+	s.metricsMu.Lock()
+	defer s.metricsMu.Unlock()
+	k := httpMetricKey{method: method, path: path, status: status}
+	s.httpTotal[k]++
+	for i, b := range httpBuckets {
+		if durS <= b {
+			s.httpBuckets[i]++
+		}
+	}
+	s.httpSum += durS
+	s.httpCount++
+}
+
+func normalizeMetricPath(p string) string {
+	switch {
+	case strings.HasPrefix(p, "/assets/"):
+		return "/assets/*"
+	case strings.HasPrefix(p, "/api/traces/") && strings.HasSuffix(p, "/promote"):
+		return "/api/traces/:id/promote"
+	default:
+		return p
+	}
 }
 
 func (s *Server) requireAdmin(next http.HandlerFunc) http.HandlerFunc {
@@ -165,6 +263,7 @@ func (s *Server) registerRoutes() {
 func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status":    "ok",
+		"version":   Version,
 		"providers": s.router.Names(),
 		"cacheSize": s.cache.Len(),
 	})
@@ -202,7 +301,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	}
 
 	tenantKey := extractTenantKey(r)
-	traceID := fmt.Sprintf("tr-%d", time.Now().UnixNano())
+	traceID := fmt.Sprintf("tr-%d-%d", started.UnixNano(), s.traceSeq.Add(1))
 	promptPreview := lastUserMessage(req.Messages)
 	spans := make([]models.TraceSpan, 0, 4)
 
@@ -534,7 +633,11 @@ func (s *Server) handlePromoteTrace(w http.ResponseWriter, r *http.Request) {
 		RequireValidJSON bool     `json:"require_valid_json"`
 		MaxLatencyMs     int64    `json:"max_latency_ms"`
 	}
-	_ = json.NewDecoder(r.Body).Decode(&body)
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil && !errors.Is(err, io.EOF) {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid JSON body"})
+		return
+	}
 	if body.Name == "" {
 		body.Name = truncateText(tr.PromptPreview, 42)
 	}
@@ -569,6 +672,7 @@ func (s *Server) handleUpdateBudget(w http.ResponseWriter, r *http.Request) {
 		RPMLimit       int     `json:"rpm_limit"`
 		DailyBudgetUSD float64 `json:"daily_budget_usd"`
 	}
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || strings.TrimSpace(body.TenantKey) == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "tenant_key is required"})
 		return
@@ -591,11 +695,12 @@ func (s *Server) handleListEvals(w http.ResponseWriter, _ *http.Request) {
 
 func (s *Server) handleCreateEval(w http.ResponseWriter, r *http.Request) {
 	var ec models.EvalCase
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 	if err := json.NewDecoder(r.Body).Decode(&ec); err != nil || len(ec.Messages) == 0 || ec.Name == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "name and messages are required"})
 		return
 	}
-	ec.ID = fmt.Sprintf("eval-%d", time.Now().UnixNano())
+	ec.ID = fmt.Sprintf("eval-%d-%d", time.Now().UnixNano(), s.traceSeq.Add(1))
 	ec.CreatedAt = time.Now().UTC()
 	s.store.AddEvalCase(ec)
 	writeJSON(w, http.StatusCreated, ec)
@@ -605,7 +710,11 @@ func (s *Server) handleRunEvals(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Model string `json:"model"`
 	}
-	_ = json.NewDecoder(r.Body).Decode(&body)
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil && !errors.Is(err, io.EOF) {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid JSON body"})
+		return
+	}
 	if body.Model == "" {
 		body.Model = "gpt-4o-mini"
 	}
@@ -642,6 +751,35 @@ func (s *Server) handleMetrics(w http.ResponseWriter, _ *http.Request) {
 	_, _ = fmt.Fprintf(w, "# HELP gateway_avg_ttft_ms Average time-to-first-token in milliseconds.\n")
 	_, _ = fmt.Fprintf(w, "# TYPE gateway_avg_ttft_ms gauge\n")
 	_, _ = fmt.Fprintf(w, "gateway_avg_ttft_ms %d\n", st.AvgTTFTMs)
+
+	s.metricsMu.Lock()
+	keys := make([]httpMetricKey, 0, len(s.httpTotal))
+	for k := range s.httpTotal {
+		keys = append(keys, k)
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		if keys[i].method != keys[j].method {
+			return keys[i].method < keys[j].method
+		}
+		if keys[i].path != keys[j].path {
+			return keys[i].path < keys[j].path
+		}
+		return keys[i].status < keys[j].status
+	})
+	_, _ = fmt.Fprintf(w, "# HELP gateway_http_requests_total Total HTTP requests handled by the gateway.\n")
+	_, _ = fmt.Fprintf(w, "# TYPE gateway_http_requests_total counter\n")
+	for _, k := range keys {
+		_, _ = fmt.Fprintf(w, "gateway_http_requests_total{method=%q,path=%q,status=\"%d\"} %d\n", k.method, k.path, k.status, s.httpTotal[k])
+	}
+	_, _ = fmt.Fprintf(w, "# HELP gateway_http_duration_seconds HTTP request latency histogram.\n")
+	_, _ = fmt.Fprintf(w, "# TYPE gateway_http_duration_seconds histogram\n")
+	for i, b := range httpBuckets {
+		_, _ = fmt.Fprintf(w, "gateway_http_duration_seconds_bucket{le=\"%g\"} %d\n", b, s.httpBuckets[i])
+	}
+	_, _ = fmt.Fprintf(w, "gateway_http_duration_seconds_bucket{le=\"+Inf\"} %d\n", s.httpCount)
+	_, _ = fmt.Fprintf(w, "gateway_http_duration_seconds_sum %.6f\n", s.httpSum)
+	_, _ = fmt.Fprintf(w, "gateway_http_duration_seconds_count %d\n", s.httpCount)
+	s.metricsMu.Unlock()
 }
 
 func extractTenantKey(r *http.Request) string {

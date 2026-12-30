@@ -3,12 +3,13 @@ name: CI
 on:
   push:
     branches: [main]
+    tags: ["v*"]
   pull_request:
     branches: [main]
 
 jobs:
   go:
-    name: Go Vet, Race Tests & Build
+    name: Go Vet, Race Tests, Vulncheck & Build
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -19,8 +20,12 @@ jobs:
         run: go vet ./...
       - name: Race tests
         run: go test -race -v ./...
-      - name: Build binary
-        run: go build -o /tmp/gateway ./cmd/gateway
+      - name: Vulnerability scan (govulncheck)
+        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+      - name: Build binaries
+        run: |
+          go build -o /tmp/gateway ./cmd/gateway
+          go build -o /tmp/loadtest ./cmd/loadtest
 
   web:
     name: Dashboard Typecheck & Build

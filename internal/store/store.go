@@ -76,12 +76,47 @@ func (s *Store) loadDisk() {
 	}
 }
 
+func writeFileAtomic(path string, data []byte) error {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, ".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
+}
+
 func (s *Store) saveEvalsLocked() {
 	if s.dataDir == "" {
 		return
 	}
 	if b, err := json.MarshalIndent(s.evals, "", "  "); err == nil {
-		_ = os.WriteFile(filepath.Join(s.dataDir, "evals.json"), b, 0o600)
+		_ = writeFileAtomic(filepath.Join(s.dataDir, "evals.json"), b)
 	}
 }
 
@@ -90,7 +125,7 @@ func (s *Store) saveRunsLocked() {
 		return
 	}
 	if b, err := json.MarshalIndent(s.evalRuns, "", "  "); err == nil {
-		_ = os.WriteFile(filepath.Join(s.dataDir, "runs.json"), b, 0o600)
+		_ = writeFileAtomic(filepath.Join(s.dataDir, "runs.json"), b)
 	}
 }
 
