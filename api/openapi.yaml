@@ -1,0 +1,140 @@
+openapi: 3.1.0
+info:
+  title: LLM Gateway & Eval Proxy API
+  version: 1.0.0
+  description: >
+    Zero-dependency Go OpenAI-compatible reverse proxy featuring tenant-isolated
+    semantic caching, automatic multi-provider failover, atomic RPM and daily USD
+    budget reservations, Prometheus metrics, and trace-to-eval regression replay.
+servers:
+  - url: https://llm-gateway-and-eval-proxy.onrender.com
+    description: Live deployment
+  - url: http://localhost:8088
+    description: Local Docker Compose
+paths:
+  /healthz:
+    get:
+      summary: Service health, version, active providers, and cache size
+      responses:
+        "200":
+          description: Healthy
+  /metrics:
+    get:
+      summary: Prometheus exposition metrics (LLM + HTTP request histograms)
+      security:
+        - AdminKey: []
+      responses:
+        "200":
+          description: text/plain Prometheus exposition
+  /v1/models:
+    get:
+      summary: List OpenAI-compatible model IDs
+      responses:
+        "200":
+          description: Model list
+  /v1/chat/completions:
+    post:
+      summary: OpenAI-compatible chat completions proxy (JSON or SSE)
+      parameters:
+        - in: header
+          name: X-Tenant-Key
+          schema:
+            type: string
+          description: Tenant identifier (ignored when Authorization Bearer is provided)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [messages]
+              properties:
+                model: { type: string, default: gpt-4o-mini }
+                messages:
+                  type: array
+                  items:
+                    type: object
+                    required: [role, content]
+                    properties:
+                      role: { type: string }
+                      content: { type: string }
+                stream: { type: boolean, default: false }
+                temperature: { type: number }
+                max_tokens: { type: integer }
+                x_cache_bypass: { type: boolean }
+                x_simulate_fault: { type: string, enum: [primary_500, primary_429] }
+      responses:
+        "200":
+          description: Completion response (JSON or text/event-stream)
+        "400":
+          description: Invalid request JSON or empty messages
+        "429":
+          description: Per-tenant RPM or daily USD budget exceeded
+        "502":
+          description: All upstream providers failed (pre-token on SSE)
+  /api/stats:
+    get:
+      summary: Aggregate gateway telemetry snapshot
+      security: [{ AdminKey: [] }]
+      responses:
+        "200": { description: Stats JSON }
+  /api/traces:
+    get:
+      summary: List newest 50 request traces with span waterfalls
+      security: [{ AdminKey: [] }]
+      responses:
+        "200": { description: Trace list }
+  /api/traces/{id}/promote:
+    post:
+      summary: Promote a recorded trace into a golden eval case
+      security: [{ AdminKey: [] }]
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string }
+      responses:
+        "201": { description: Created eval case }
+        "404": { description: Trace not found }
+  /api/budgets:
+    get:
+      summary: List tenant RPM and daily USD budget policies
+      security: [{ AdminKey: [] }]
+      responses:
+        "200": { description: Budget list }
+    put:
+      summary: Update RPM or daily USD budget policy for a tenant
+      security: [{ AdminKey: [] }]
+      responses:
+        "200": { description: Updated budget }
+        "400": { description: Missing tenant_key or invalid JSON }
+  /api/cache/clear:
+    post:
+      summary: Evict all semantic cache entries
+      security: [{ AdminKey: [] }]
+      responses:
+        "200": { description: Cleared }
+  /api/evals:
+    get:
+      summary: List golden eval cases and recent replay runs
+      security: [{ AdminKey: [] }]
+      responses:
+        "200": { description: Eval suite and runs }
+    post:
+      summary: Create a golden eval case
+      security: [{ AdminKey: [] }]
+      responses:
+        "201": { description: Created eval case }
+        "400": { description: Invalid eval case }
+  /api/evals/run:
+    post:
+      summary: Replay golden eval suite against a candidate model
+      security: [{ AdminKey: [] }]
+      responses:
+        "200": { description: Completed eval run }
+components:
+  securitySchemes:
+    AdminKey:
+      type: apiKey
+      in: header
+      name: X-Admin-Key

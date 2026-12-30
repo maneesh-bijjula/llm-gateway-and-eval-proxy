@@ -53,6 +53,7 @@ func main() {
 
 	srv := server.New(router, semCache, lim, st, webFS)
 	srv.SetAuth(cfg.AdminAPIKey, cfg.AllowedOrigins)
+	srv.SetAccessLog(true)
 	if cfg.AdminAPIKey == "" {
 		log.Println("WARNING: GATEWAY_ADMIN_KEY is unset; /api/* and /metrics are open. Set GATEWAY_ADMIN_KEY to restrict access.")
 	}

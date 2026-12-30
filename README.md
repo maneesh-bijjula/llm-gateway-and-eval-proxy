@@ -4,6 +4,8 @@ A zero-dependency Go OpenAI-compatible reverse proxy and React/TypeScript observ
 
 **[Open Live Demo →](https://llm-gateway-and-eval-proxy.onrender.com)**
 
+![LLM Gateway & Eval Proxy traces console showing exact miss, semantic hit, automatic provider failover, span waterfall, and trace-to-eval promotion](docs/screenshots/console.png)
+
 ## Architecture
 
 ```mermaid
@@ -14,10 +16,16 @@ flowchart TD
     Cache -- Hit --> Client
     Cache -- Miss --> Router["Failover Router · Primary → Fallback"]
     Router --> Upstreams["OpenAI-Compatible Upstreams"]
-    Proxy --> Store["Traces & Golden Evals"]
-    Proxy --> Metrics["Prometheus /metrics"]
+    Proxy --> Store["Traces & Golden Evals (Atomic Persist)"]
+    Proxy --> Metrics["Prometheus /metrics · LLM + HTTP Histograms"]
     Store --> UI["React Dashboard · Waterfall · Replay · Budgets"]
 ```
+
+## Console Walkthrough
+
+| Golden Eval Replay Suite | Tenant RPM & Daily USD Budgets |
+| :---: | :---: |
+| ![Golden eval replay suite showing saved JSON and substring contracts passing against gpt-4o-mini with cost and latency telemetry](docs/screenshots/evals.png) | ![Per-tenant RPM and daily USD budget gauges, semantic cache controls, and policy editor](docs/screenshots/budgets.png) |
 
 ## Key Engineering Highlights
 
@@ -73,7 +81,25 @@ curl -si https://llm-gateway-and-eval-proxy.onrender.com/v1/chat/completions \
   -d '{"model":"gpt-4o-mini","x_simulate_fault":"primary_500","messages":[{"role":"user","content":"Explain Raft consensus algorithm"}]}' | grep -i x-gateway-
 ```
 
-## Benchmarks
+## Production Artifacts & Engineering Decisions
+
+- **Architecture Decision Records:** [docs/ARCHITECTURE_DECISIONS.md](docs/ARCHITECTURE_DECISIONS.md) (6 ADRs covering zero-dep Go proxy, partitioned inverted-index semantic cache, atomic USD reservations, deferred SSE headers, bearer-first tenant identity, and atomic temp-rename persistence).
+- **OpenAPI 3.1 Spec:** [api/openapi.yaml](api/openapi.yaml) documenting all 13 proxy, eval, budget, trace, and metrics routes.
+- **Observability:** Importable [Grafana dashboard](deploy/observability/grafana-dashboard.json) and [Prometheus alert rules](deploy/observability/prometheus-alerts.yml) (5xx rate, frequent failovers, p95 latency > 2s, elevated 429s).
+- **Security & CI Delivery:** GitHub Actions runs `go vet ./...`, `go test -race ./...`, **`govulncheck ./...`**, frontend typecheck/build, Docker build, and GHCR publishing on `main` and `v*` semver tags.
+
+## Live TCP 3-Server Load & Fault Test (`cmd/loadtest`)
+
+Measured locally on Apple M3 (`darwin/arm64`, Go 1.27.5) over real loopback TCP sockets across gateway + primary + fallback `net/http` servers (`0` client errors across all 1,600 benchmarked requests):
+
+| Scenario (Live TCP 3-Server) | Concurrency | Requests | RPS | p50 (ms) | p95 (ms) | p99 (ms) | Errors |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Exact cache hit | `c=16` | `n=400` | **`26,160`** | `0.56` | `1.09` | `1.52` | `0` |
+| Semantic cache hit | `c=16` | `n=400` | **`27,379`** | `0.56` | `1.11` | `1.34` | `0` |
+| Upstream proxy miss (healthy) | `c=16` | `n=400` | **`14,855`** | `1.03` | `1.84` | `2.12` | `0` |
+| Primary HTTP `500` failover (`400/400`) | `c=16` | `n=400` | **`13,026`** | `1.19` | `1.91` | `2.19` | `0` |
+
+## Microbenchmarks (In-Process Go)
 
 Apple M3 (`darwin/arm64`), Go 1.27.5, 500 distinct warm cache entries. HTTP proxy benchmarks run the full in-process `httptest` handler stack excluding network/TLS and upstream model latency.
 
